@@ -1,6 +1,10 @@
 import path from 'path';
 import crypto from 'crypto';
+import { execSync } from 'child_process';
+import { writeFile, unlink } from 'fs/promises';
+import os from 'os';
 import protobuf from 'protobufjs';
+import JSZip from 'jszip';
 import { buildRTF, hexToRgb } from './rtf';
 import type {
   PresentationState,
@@ -11,8 +15,7 @@ import type {
   VideoElement,
 } from './types';
 
-// Proto files live one directory above the slide-builder project root.
-const PROTO_DIR = path.resolve(process.cwd(), '..', 'ProPresenter7-Proto-master', 'Proto 19beta');
+const PROTO_DIR = path.resolve(process.cwd(), '.claude', 'worktrees', 'vigilant-ishizaka-209c0a', 'proto');
 const NULL_UUID = '00000000-0000-0000-0000-000000000000';
 
 const uid = () => ({ string: crypto.randomUUID() });
@@ -288,4 +291,311 @@ export async function buildProBundle(presentation: PresentationState): Promise<{
 
   const bytes = Presentation.encode(Presentation.create(msg)).finish();
   return { binary: Buffer.from(bytes), mediaFiles };
+}
+
+// ── Theme-aware export ───────────────────────────────────────────────────────
+
+function isUUIDObj(v: unknown): boolean {
+  return (
+    typeof v === 'object' &&
+    v !== null &&
+    typeof (v as Record<string, unknown>).string === 'string' &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+      (v as Record<string, unknown>).string as string,
+    )
+  );
+}
+
+function deepCloneWithFreshUUIDs(obj: unknown): unknown {
+  if (obj === null || obj === undefined) return obj;
+  if (obj instanceof Uint8Array) return new Uint8Array(obj);
+  if (Buffer.isBuffer(obj)) return Buffer.from(obj as Buffer);
+  if (typeof obj !== 'object') return obj;
+  if (isUUIDObj(obj)) return uid();
+  if (Array.isArray(obj)) return obj.map(deepCloneWithFreshUUIDs);
+  const result: Record<string, unknown> = {};
+  for (const key of Object.keys(obj as object)) {
+    result[key] = deepCloneWithFreshUUIDs((obj as Record<string, unknown>)[key]);
+  }
+  return result;
+}
+
+function buildThemeRTF(templateRtfData: Uint8Array, newText: string): Buffer {
+  const marker = '\\CocoaLigature0 ';
+  const rtfStr = Buffer.from(templateRtfData).toString('binary');
+  const idx = rtfStr.indexOf(marker);
+
+  const escaped = newText
+    .replace(/\\/g, '\\\\')
+    .replace(/\{/g, '\\{')
+    .replace(/\}/g, '\\}')
+    .replace(/\n/g, '\\par\n');
+
+  if (idx === -1) {
+    const lastBrace = rtfStr.lastIndexOf('}');
+    if (lastBrace !== -1) {
+      return Buffer.from(rtfStr.slice(0, lastBrace) + escaped + '}', 'binary');
+    }
+    return Buffer.from(rtfStr + escaped, 'binary');
+  }
+
+  const header = rtfStr.slice(0, idx + marker.length);
+  return Buffer.from(header + escaped + '}', 'binary');
+}
+
+interface ThemeAsset {
+  filename: string;  // original basename (e.g. "SLIDE_BLANK2.png")
+  workspacePath: string; // absolute disk path written into [workspace]/Media/Assets/
+}
+
+function pathToFileURL(absPath: string): string {
+  // Encode each path segment but leave slashes intact
+  return 'file://' + absPath.split('/').map(seg => encodeURIComponent(seg)).join('/');
+}
+
+function replaceMediaURL(obj: unknown, assetByFilename: Map<string, ThemeAsset>): void {
+  if (!obj || typeof obj !== 'object') return;
+  if (Array.isArray(obj)) {
+    obj.forEach(item => replaceMediaURL(item, assetByFilename));
+    return;
+  }
+  const o = obj as Record<string, unknown>;
+
+  // Walk every key. If the value looks like a URL proto object (has absoluteString
+  // pointing to /UserWorkspaces/, or has a local.path), try to replace it.
+  // This handles both `url` and `manufactureUrl` (and any other URL-typed field)
+  // without hard-coding field names.
+  for (const key of Object.keys(o)) {
+    const val = o[key];
+    if (!val || typeof val !== 'object' || Array.isArray(val)) continue;
+    const maybe = val as Record<string, unknown>;
+
+    let filename = '';
+    if (typeof maybe.absoluteString === 'string' && maybe.absoluteString.includes('UserWorkspaces')) {
+      filename = path.basename(decodeURIComponent(maybe.absoluteString.replace(/^file:\/\//, '')));
+    } else if (maybe.local && typeof maybe.local === 'object') {
+      const local = maybe.local as Record<string, unknown>;
+      if (typeof local.path === 'string') filename = path.basename(local.path as string);
+    }
+
+    const asset = filename ? assetByFilename.get(filename) : undefined;
+    if (asset) {
+      o[key] = {
+        platform: 1, // PLATFORM_MACOS
+        absoluteString: pathToFileURL(asset.workspacePath),
+        local: { root: ROOT_SHOW, path: `Media/Assets/${asset.filename}` },
+      };
+    } else {
+      replaceMediaURL(val, assetByFilename);
+    }
+  }
+}
+
+function buildThemeCue(
+  templateElements: unknown[],
+  cueUUID: string,
+  canvasWidth: number,
+  canvasHeight: number,
+  newText: string | null,
+  assetByFilename: Map<string, ThemeAsset>,
+): unknown {
+  const elements = templateElements.map(el => {
+    const raw = el as Record<string, unknown>;
+    const info = typeof raw.info === 'number' ? raw.info : 0;
+    const isText = (info & 2) !== 0;
+    const cloned = deepCloneWithFreshUUIDs(el) as Record<string, unknown>;
+
+    if (isText && newText !== null) {
+      const element = cloned.element as Record<string, unknown> | undefined;
+      const text = element?.text as Record<string, unknown> | undefined;
+      if (text?.rtfData instanceof Uint8Array) {
+        text.rtfData = buildThemeRTF(text.rtfData, newText);
+      }
+    }
+
+    // Replace theme absolute URLs with bundled ROOT_SHOW paths
+    replaceMediaURL(cloned, assetByFilename);
+
+    return cloned;
+  });
+
+  return {
+    uuid: { string: cueUUID },
+    completionTargetUuid: { string: NULL_UUID },
+    completionActionType: 1,
+    completionActionUuid: { string: NULL_UUID },
+    triggerTime: {},
+    actions: [
+      {
+        uuid: uid(),
+        isEnabled: true,
+        type: 11,
+        slide: {
+          presentation: {
+            baseSlide: {
+              uuid: uid(),
+              size: { width: canvasWidth, height: canvasHeight },
+              elements,
+            },
+          },
+        },
+      },
+    ],
+    isEnabled: true,
+  };
+}
+
+function extractWorkspaceRoot(absoluteString: string): string | null {
+  // "file:///Users/user/.../UserWorkspaces/NW Kids Wexford/Themes/..."
+  const decoded = decodeURIComponent(absoluteString.replace(/^file:\/\//, ''));
+  const marker = '/UserWorkspaces/';
+  const idx = decoded.indexOf(marker);
+  if (idx === -1) return null;
+  const afterMarker = decoded.slice(idx + marker.length);
+  const slash = afterMarker.indexOf('/');
+  if (slash === -1) return null;
+  return decoded.slice(0, idx + marker.length + slash); // ".../UserWorkspaces/NW Kids Wexford"
+}
+
+function findFirstAbsoluteString(obj: unknown, depth = 0): string | null {
+  if (!obj || typeof obj !== 'object' || depth > 15) return null;
+  const o = obj as Record<string, unknown>;
+  if (typeof o.absoluteString === 'string' && o.absoluteString.includes('/UserWorkspaces/')) {
+    return o.absoluteString;
+  }
+  for (const key of Object.keys(o)) {
+    const found = findFirstAbsoluteString(o[key], depth + 1);
+    if (found) return found;
+  }
+  return null;
+}
+
+export async function buildProBundleWithTheme(
+  presentation: PresentationState,
+  themeZipBytes: Buffer,
+): Promise<{ binary: Buffer; mediaFiles: MediaFile[] }> {
+  const root = await protobuf.load([
+    path.join(PROTO_DIR, 'presentation.proto'),
+    path.join(PROTO_DIR, 'template.proto'),
+  ]);
+  const Presentation = root.lookupType('rv.data.Presentation');
+  const TemplateDocument = root.lookupType('rv.data.Template.Document');
+
+  // Write the .protheme to a temp file — JSZip rejects ZIP64, system unzip handles it
+  const tmpProtheme = path.join(os.tmpdir(), `protheme-${Date.now()}-${crypto.randomUUID()}.zip`);
+  let themeBinary: Buffer;
+  let listing: string;
+
+  try {
+    await writeFile(tmpProtheme, themeZipBytes);
+
+    try {
+      listing = execSync(`unzip -Z1 "${tmpProtheme}"`, { encoding: 'utf8' });
+    } catch (err: unknown) {
+      listing = (err as { stdout?: string }).stdout ?? '';
+    }
+    const allEntries = listing.split('\n').map(l => l.trim()).filter(Boolean);
+
+    const themeEntryName = allEntries.find(l => l === 'Theme' || l.endsWith('/Theme'));
+    if (!themeEntryName) throw new Error('No Theme binary found in .protheme');
+    try {
+      themeBinary = execSync(`unzip -p "${tmpProtheme}" "${themeEntryName}"`);
+    } catch (err: unknown) {
+      const e = err as { stdout?: Buffer };
+      if (e.stdout && e.stdout.length > 0) themeBinary = e.stdout;
+      else throw err;
+    }
+  } finally {
+    unlink(tmpProtheme).catch(() => {});
+  }
+
+  const themeMsg = TemplateDocument.decode(themeBinary!) as unknown as {
+    slides: Array<{ baseSlide: { elements: unknown[] } }>;
+  };
+
+  if (!themeMsg.slides || themeMsg.slides.length < 2) {
+    throw new Error('Theme must have at least 2 slides (logo + content)');
+  }
+
+  // Find the ProPresenter workspace root from the theme's own URLs
+  const firstAbsURL = findFirstAbsoluteString(themeMsg);
+  const workspaceRoot = firstAbsURL ? extractWorkspaceRoot(firstAbsURL) : null;
+  if (!workspaceRoot) {
+    throw new Error('Could not determine ProPresenter workspace root from theme URLs');
+  }
+  const mediaAssetsDir = path.join(workspaceRoot, 'Media', 'Assets');
+
+  // Re-open the protheme to extract image assets into the workspace Media/Assets folder.
+  // This mirrors exactly what ProPresenter does when you add media to a presentation.
+  const tmpProtheme2 = path.join(os.tmpdir(), `protheme-${Date.now()}-${crypto.randomUUID()}.zip`);
+  const assetByFilename = new Map<string, ThemeAsset>();
+
+  try {
+    await writeFile(tmpProtheme2, themeZipBytes);
+
+    const allEntries = listing.split('\n').map(l => l.trim()).filter(Boolean);
+    const imageEntries = allEntries.filter(l => /\.(png|jpg|jpeg|gif|tiff|bmp)$/i.test(l));
+
+    for (const entry of imageEntries) {
+      const filename = path.basename(entry);
+      const workspacePath = path.join(mediaAssetsDir, filename);
+
+      let data: Buffer;
+      try {
+        data = execSync(`unzip -p "${tmpProtheme2}" "${entry}"`, { maxBuffer: 64 * 1024 * 1024 });
+      } catch (err: unknown) {
+        const e = err as { stdout?: Buffer };
+        if (e.stdout && e.stdout.length > 0) data = e.stdout;
+        else continue;
+      }
+
+      await writeFile(workspacePath, data);
+      assetByFilename.set(filename, { filename, workspacePath });
+    }
+  } finally {
+    unlink(tmpProtheme2).catch(() => {});
+  }
+
+  const logoElements = themeMsg.slides[0].baseSlide.elements ?? [];
+  const contentElements = themeMsg.slides[1].baseSlide.elements ?? [];
+
+  const { name, canvasWidth, canvasHeight, slides } = presentation;
+  const groupUUID = crypto.randomUUID();
+  const allCueUUIDs = [
+    crypto.randomUUID(),
+    ...slides.map(() => crypto.randomUUID()),
+  ];
+
+  const cues: unknown[] = [];
+  cues.push(buildThemeCue(logoElements, allCueUUIDs[0], canvasWidth, canvasHeight, null, assetByFilename));
+  for (let i = 0; i < slides.length; i++) {
+    const textEl = slides[i].elements.find(e => e.type === 'text') as TextElement | undefined;
+    const text = textEl?.content ?? '';
+    cues.push(buildThemeCue(contentElements, allCueUUIDs[i + 1], canvasWidth, canvasHeight, text, assetByFilename));
+  }
+
+  const msg = {
+    applicationInfo: {
+      platform: 2,
+      application: 1,
+      applicationVersion: { majorVersion: 19, patchVersion: 1 },
+    },
+    uuid: uid(),
+    name: name || 'Untitled Presentation',
+    background: { color: { alpha: 1 } },
+    selectedArrangement: uid(),
+    cueGroups: [
+      {
+        group: { uuid: { string: groupUUID }, name: 'Group' },
+        cueIdentifiers: allCueUUIDs.map(u => ({ string: u })),
+      },
+    ],
+    cues,
+    ccli: {},
+    timeline: { duration: 300 },
+  };
+
+  const bytes = Presentation.encode(Presentation.create(msg)).finish();
+  // Images are now in the ProPresenter workspace — no need to bundle them
+  return { binary: Buffer.from(bytes), mediaFiles: [] };
 }

@@ -1,7 +1,7 @@
 'use client';
 
 import { useState, useCallback, useRef } from 'react';
-import type { PresentationState, SlideState, SlideElement, ElementType } from '@/lib/types';
+import type { PresentationState, SlideState, SlideElement, ElementType, TextElement } from '@/lib/types';
 import SlideList from './SlideList';
 import Canvas from './Canvas';
 import PropertiesPanel from './PropertiesPanel';
@@ -63,6 +63,10 @@ export default function SlideBuilder() {
   const [selectedElementId, setSelectedElementId] = useState<string | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const [themeFile, setThemeFile] = useState<File | null>(null);
+  const docxInputRef = useRef<HTMLInputElement>(null);
+  const themeInputRef = useRef<HTMLInputElement>(null);
 
   const selectedSlide = presentation.slides.find(s => s.id === selectedSlideId) ?? null;
   const selectedElement = selectedSlide?.elements.find(e => e.id === selectedElementId) ?? null;
@@ -173,16 +177,78 @@ export default function SlideBuilder() {
     setShowSettings(false);
   }, []);
 
+  // ── Import from Word ──────────────────────────────────────────────────────
+
+  const handleDocxImport = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    // Reset input so re-uploading the same file triggers onChange again
+    e.target.value = '';
+
+    setImporting(true);
+    try {
+      const fd = new FormData();
+      fd.append('file', file);
+      const res = await fetch('/api/import-docx', { method: 'POST', body: fd });
+      const data = await res.json();
+      if (!res.ok) {
+        alert(`Import failed: ${data.error}`);
+        return;
+      }
+
+      const texts: string[] = data.slides;
+      const { canvasWidth, canvasHeight } = presentation;
+      const padX = Math.round(canvasWidth * 0.05);
+      const padY = Math.round(canvasHeight * 0.1);
+
+      const newSlides: SlideState[] = texts.map(text => {
+        const el: TextElement = {
+          id: crypto.randomUUID(),
+          type: 'text',
+          x: padX,
+          y: padY,
+          width: canvasWidth - padX * 2,
+          height: canvasHeight - padY * 2,
+          content: text,
+          fontName: 'Arial',
+          fontSize: 72,
+          color: '#ffffff',
+          alignment: 'center',
+          bold: false,
+          italic: false,
+        };
+        return { id: crypto.randomUUID(), backgroundColor: '#000000', elements: [el] };
+      });
+
+      const name = file.name.replace(/\.docx$/i, '');
+      setPresentation(p => ({ ...p, name, slides: newSlides }));
+      setSelectedSlideId(newSlides[0]?.id ?? null);
+      setSelectedElementId(null);
+    } catch (err) {
+      alert(`Import error: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setImporting(false);
+    }
+  }, [presentation]);
+
   // ── Export ────────────────────────────────────────────────────────────────
 
   const handleExport = useCallback(async () => {
     setExporting(true);
     try {
-      const res = await fetch('/api/export', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(presentation),
-      });
+      let res: Response;
+      if (themeFile) {
+        const fd = new FormData();
+        fd.append('presentation', JSON.stringify(presentation));
+        fd.append('theme', themeFile);
+        res = await fetch('/api/export', { method: 'POST', body: fd });
+      } else {
+        res = await fetch('/api/export', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(presentation),
+        });
+      }
       if (!res.ok) {
         const { error } = await res.json();
         alert(`Export failed: ${error}`);
@@ -202,7 +268,7 @@ export default function SlideBuilder() {
     } finally {
       setExporting(false);
     }
-  }, [presentation]);
+  }, [presentation, themeFile]);
 
   // ── Render ────────────────────────────────────────────────────────────────
 
@@ -242,6 +308,90 @@ export default function SlideBuilder() {
         </span>
 
         <div style={{ flex: 1 }} />
+
+        {/* Hidden docx file input */}
+        <input
+          ref={docxInputRef}
+          type="file"
+          accept=".docx"
+          style={{ display: 'none' }}
+          onChange={handleDocxImport}
+        />
+
+        {/* Hidden theme file input */}
+        <input
+          ref={themeInputRef}
+          type="file"
+          accept=".protheme"
+          style={{ display: 'none' }}
+          onChange={e => {
+            const f = e.target.files?.[0] ?? null;
+            setThemeFile(f);
+            e.target.value = '';
+          }}
+        />
+
+        {/* Import from Word */}
+        <button
+          onClick={() => docxInputRef.current?.click()}
+          disabled={importing}
+          style={{
+            padding: '6px 14px',
+            borderRadius: 6,
+            border: '1px solid #2d3748',
+            background: 'transparent',
+            color: importing ? '#475569' : '#94a3b8',
+            cursor: importing ? 'not-allowed' : 'pointer',
+            fontSize: 13,
+            fontWeight: 500,
+          }}
+          className="hover:border-slate-500 hover:text-slate-200 transition-colors"
+        >
+          {importing ? 'Importing…' : 'Import .docx'}
+        </button>
+
+        {/* Theme picker */}
+        <button
+          onClick={() => themeInputRef.current?.click()}
+          title={themeFile ? `Theme: ${themeFile.name}` : 'Select a .protheme file to apply on export'}
+          style={{
+            padding: '6px 14px',
+            borderRadius: 6,
+            border: themeFile ? '1px solid #3b82f6' : '1px solid #2d3748',
+            background: themeFile ? '#1e3a5f' : 'transparent',
+            color: themeFile ? '#93c5fd' : '#94a3b8',
+            cursor: 'pointer',
+            fontSize: 13,
+            fontWeight: 500,
+            maxWidth: 160,
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
+          }}
+          className="hover:border-slate-500 hover:text-slate-200 transition-colors"
+        >
+          {themeFile ? `Theme: ${themeFile.name.replace(/\.protheme$/i, '')}` : 'Apply Theme…'}
+        </button>
+
+        {/* Clear theme */}
+        {themeFile && (
+          <button
+            onClick={() => setThemeFile(null)}
+            title="Remove theme"
+            style={{
+              width: 24, height: 24,
+              borderRadius: 4,
+              background: 'transparent',
+              border: 'none',
+              color: '#64748b',
+              cursor: 'pointer',
+              fontSize: 14,
+              display: 'flex', alignItems: 'center', justifyContent: 'center',
+              marginLeft: -8,
+            }}
+            className="hover:text-red-400 transition-colors"
+          >✕</button>
+        )}
 
         {/* Settings gear */}
         <button

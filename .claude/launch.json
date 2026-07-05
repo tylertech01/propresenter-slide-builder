@@ -3,8 +3,8 @@
   "configurations": [
     {
       "name": "slide-builder",
-      "runtimeExecutable": "npm",
-      "runtimeArgs": ["run", "dev"],
+      "runtimeExecutable": "/Users/tylervandenberg/Documents/GitHub/propresenter-slide-builder/node_modules/.bin/next",
+      "runtimeArgs": ["dev", "--cwd", "/Users/tylervandenberg/Documents/GitHub/propresenter-slide-builder"],
       "port": 3000
     }
   ]
