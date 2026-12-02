@@ -11,8 +11,7 @@ import type {
   VideoElement,
 } from './types';
 
-// Proto files live one directory above the slide-builder project root.
-const PROTO_DIR = path.resolve(process.cwd(), '..', 'ProPresenter7-Proto-master', 'Proto 19beta');
+const PROTO_DIR = path.resolve(process.cwd(), 'proto');
 const NULL_UUID = '00000000-0000-0000-0000-000000000000';
 
 const uid = () => ({ string: crypto.randomUUID() });
